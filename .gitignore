@@ -1,0 +1,18 @@
+# Build artifacts
+build/
+out/
+dist/
+*.user
+*.suo
+*.pdb
+*.ilk
+*.log
+.vs/
+.vscode/
+CMakeUserPresets.json
+
+# Never commit proprietary NVIDIA runtime DLLs into source control!
+*.dll
+*.cubin
+*.fatbin
+!cmake/**
