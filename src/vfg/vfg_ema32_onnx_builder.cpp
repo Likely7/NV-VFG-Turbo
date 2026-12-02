@@ -112,6 +112,7 @@ struct PbWriter {
 
 // ONNX TensorProto DataType enum
 constexpr int64_t ONNX_FLOAT   = 1;
+constexpr int64_t ONNX_INT32   = 6;
 constexpr int64_t ONNX_INT64   = 7;
 constexpr int64_t ONNX_FLOAT16 = 10;
 
@@ -218,6 +219,15 @@ struct OnnxBuilder {
         return n;
     }
 
+    std::string constI32(const std::vector<int32_t>& vals, const std::string& name = "") {
+        std::string n = name.empty() ? nextName("ci32") : name;
+        if (!initSet.count(n)) {
+            initSet[n] = true;
+            inits.push_back(makeTensorProto(n, ONNX_INT32, { int64_t(vals.size()) }, vals.data(), vals.size() * sizeof(int32_t)));
+        }
+        return n;
+    }
+
     std::string constI64(const std::vector<int64_t>& vals, const std::string& name = "") {
         std::string n = name.empty() ? nextName("ci64") : name;
         if (!initSet.count(n)) {
@@ -231,7 +241,8 @@ struct OnnxBuilder {
                         const std::vector<std::string>& inputs,
                         const std::string& outputName = "",
                         const std::string& nodeName = "",
-                        const std::vector<PbWriter>& attrs = {}) {
+                        const std::vector<PbWriter>& attrs = {},
+                        const std::string& domain = "") {
         std::string out = outputName.empty() ? nextName(opType) : outputName;
         std::string nm = nodeName.empty() ? nextName("n_" + opType) : nodeName;
         PbWriter node;
@@ -240,6 +251,7 @@ struct OnnxBuilder {
         node.writeString(3, nm);
         node.writeString(4, opType);
         for (const auto& a : attrs) node.writeMessage(5, a);
+        if (!domain.empty()) node.writeString(7, domain);
         nodes.push_back(std::move(node));
         return out;
     }
@@ -325,9 +337,26 @@ struct OnnxBuilder {
         return reshape(y2, outShape);
     }
 
-    std::string geluTanh(const std::string& x, const std::string& tag) {
-        // ONNX opset 20 native Gelu -> fuses into DML_OPERATOR_ACTIVATION_GELU (+ preceding Conv!)
-        return addNode("Gelu", { x }, "", tag, { makeAttrString("approximate", "tanh") });
+    std::string linear2DRaw(const std::string& x, int64_t M, int64_t K, int64_t N,
+                            const std::vector<uint16_t>& wFp16, const std::vector<uint16_t>& bFp16,
+                            const std::vector<int64_t>& outShape, const std::string& tag) {
+        std::string wn = constFp16(wFp16, { K, N }, tag + "_w");
+        std::string bn = constFp16(bFp16, { N }, tag + "_b");
+        std::string x2 = reshape(x, { M, K });
+        std::string y2 = addNode("Gemm", { x2, wn, bn }, "", tag + "_gemm", {
+            makeAttrFloat("alpha", 1.0f),
+            makeAttrFloat("beta", 1.0f),
+            makeAttrInt("transA", 0),
+            makeAttrInt("transB", 0),
+        });
+        if (outShape.size() == 2 && outShape[0] == M && outShape[1] == N) return y2;
+        return reshape(y2, outShape);
+    }
+
+    std::string fastGelu(const std::string& x, const std::string& tag) {
+        // com.microsoft::FastGelu maps directly to fused DML_OPERATOR_ACTIVATION_GELU (tanh approx),
+        // avoiding ORT's 9-node FP32 CastLike/Pow/Sqrt/Tanh expansion of opset-20 Gelu(approximate="tanh")!
+        return addNode("FastGelu", { x }, "", tag, {}, "com.microsoft");
     }
 
     std::string rollHW(const std::string& xNhwc, int64_t H, int64_t W, int64_t shiftY, int64_t shiftX) {
@@ -370,7 +399,8 @@ struct OnnxBuilder {
     std::vector<uint8_t> serializeModel(const std::string& graphName,
                                         const std::vector<PbWriter>& inputs,
                                         const std::vector<PbWriter>& outputs,
-                                        int64_t opsetVer = 20) {
+                                        int64_t opsetVer = 20,
+                                        bool includeMsDomain = false) {
         PbWriter graph;
         for (const auto& n : nodes) graph.writeMessage(1, n);
         graph.writeString(2, graphName);
@@ -387,6 +417,12 @@ struct OnnxBuilder {
         model.writeString(2, "NV-VFG-Turbo-EMA32");
         model.writeMessage(7, graph);
         model.writeMessage(8, opset);
+        if (includeMsDomain) {
+            PbWriter msOp;
+            msOp.writeString(1, "com.microsoft");
+            msOp.writeInt64(2, 1);
+            model.writeMessage(8, msOp);
+        }
         return std::move(model.buf);
     }
 };
@@ -521,6 +557,58 @@ void makeCorEmbedFp16(int64_t H, int64_t W,
     outCorHeads.insert(outCorHeads.end(), headsSingle.begin(), headsSingle.end());
 }
 
+// Precompute exact 1-step Gather index tables that fuse:
+//   - Forward: symmetric zero-pad + roll(-shift, -shift) + 7x7 window partition ([H*W + 1] -> [nW * 49])
+//   - Reverse: 7x7 window reverse + roll(+shift, +shift) + symmetric crop       ([nW * 49] -> [H*W])
+void makeWindowGatherIndices(int64_t H, int64_t W,
+                             int64_t padL, int64_t padR, int64_t padT, int64_t padB,
+                             int64_t shift,
+                             std::vector<int32_t>& outFwdIdx,
+                             std::vector<int32_t>& outRevIdx,
+                             int64_t ws = 7) {
+    const int64_t Hp = H + padT + padB;
+    const int64_t Wp = W + padL + padR;
+    const int64_t nWh = Hp / ws, nWw = Wp / ws, nW = nWh * nWw;
+    const int32_t padSentinel = static_cast<int32_t>(H * W);
+
+    outFwdIdx.resize(static_cast<size_t>(nW * ws * ws));
+    for (int64_t wy = 0; wy < nWh; ++wy) {
+        for (int64_t wx = 0; wx < nWw; ++wx) {
+            const int64_t wBase = (wy * nWw + wx) * (ws * ws);
+            for (int64_t ty = 0; ty < ws; ++ty) {
+                const int64_t ry = wy * ws + ty;
+                const int64_t py = (ry + shift) % Hp;
+                const int64_t y  = py - padT;
+                for (int64_t tx = 0; tx < ws; ++tx) {
+                    const int64_t rx = wx * ws + tx;
+                    const int64_t px = (rx + shift) % Wp;
+                    const int64_t x  = px - padL;
+                    const size_t dst = static_cast<size_t>(wBase + ty * ws + tx);
+                    if (y >= 0 && y < H && x >= 0 && x < W) {
+                        outFwdIdx[dst] = static_cast<int32_t>(y * W + x);
+                    } else {
+                        outFwdIdx[dst] = padSentinel;
+                    }
+                }
+            }
+        }
+    }
+
+    outRevIdx.resize(static_cast<size_t>(H * W));
+    for (int64_t y = 0; y < H; ++y) {
+        const int64_t py = y + padT;
+        const int64_t ry = (py - shift + Hp) % Hp;
+        const int64_t wy = ry / ws, ty = ry % ws;
+        for (int64_t x = 0; x < W; ++x) {
+            const int64_t px = x + padL;
+            const int64_t rx = (px - shift + Wp) % Wp;
+            const int64_t wx = rx / ws, tx = rx % ws;
+            outRevIdx[static_cast<size_t>(y * W + x)] =
+                static_cast<int32_t>((wy * nWw + wx) * (ws * ws) + ty * ws + tx);
+        }
+    }
+}
+
 bool buildTransformerStage(OnnxBuilder& gb,
                            const std::string& xNhwc,
                            int64_t H, int64_t W,
@@ -535,20 +623,31 @@ bool buildTransformerStage(OnnxBuilder& gb,
     const int64_t padL = (Wp - W) / 2, padR = Wp - W - padL;
     const int64_t nWh = Hp / ws, nWw = Wp / ws, nW = nWh * nWw;
     const int64_t hd = C / numHeads, mdH = motionDim / numHeads;
+    const float qScale = 1.0f / std::sqrt(float(hd));
 
-    const std::string cScale = gb.constScalarFp16(1.0f / std::sqrt(float(hd)), prefix + "_scale");
-    // Deduplicate the two attention masks (shift=0 reused by blocks 0 & 2; shift=3 reused by blocks 1 & 3)
+    // Deduplicate static masks and Gather permutation tables (shift=0 reused by blocks 0&2; shift=3 by blocks 1&3)
     const std::string maskS0 = gb.constFp16(makeSwinMaskFp16(H, W, padL, padR, padT, padB, 0, ws),
                                             { 2 * nW, 1, 49, 49 }, prefix + "_mask_s0");
     const std::string maskS3 = gb.constFp16(makeSwinMaskFp16(H, W, padL, padR, padT, padB, 3, ws),
                                             { 2 * nW, 1, 49, 49 }, prefix + "_mask_s3");
 
+    std::vector<int32_t> fwd0, rev0, fwd3, rev3;
+    makeWindowGatherIndices(H, W, padL, padR, padT, padB, 0, fwd0, rev0, ws);
+    makeWindowGatherIndices(H, W, padL, padR, padT, padB, 3, fwd3, rev3, ws);
+    const std::string fwdIdxS0 = gb.constI32(fwd0, prefix + "_fwd_s0");
+    const std::string revIdxS0 = gb.constI32(rev0, prefix + "_rev_s0");
+    const std::string fwdIdxS3 = gb.constI32(fwd3, prefix + "_fwd_s3");
+    const std::string revIdxS3 = gb.constI32(rev3, prefix + "_rev_s3");
+    const bool needsPad = (padT != 0 || padB != 0 || padL != 0 || padR != 0);
+
     std::vector<std::string> motions;
-    std::string x = xNhwc;
+    std::string x = gb.reshape(xNhwc, { 2, H * W, C });
     for (int64_t bi = 0; bi < depth; ++bi) {
         const std::string bp = prefix + "." + std::to_string(bi);
         const std::string tag = "b" + std::to_string(C) + "_" + std::to_string(bi);
         const int64_t shift = (bi % 2 == 1) ? 3 : 0;
+        const std::string& fwdIdx = (shift > 0) ? fwdIdxS3 : fwdIdxS0;
+        const std::string& revIdx = (shift > 0) ? revIdxS3 : revIdxS0;
 
         const auto* n1w = gb.req(weights, bp + ".norm1.weight", err); if (!n1w) return false;
         const auto* n1b = gb.req(weights, bp + ".norm1.bias", err);   if (!n1b) return false;
@@ -571,77 +670,89 @@ bool buildTransformerStage(OnnxBuilder& gb,
         const auto* fc2w = gb.req(weights, bp + ".mlp.fc2.weight", err); if (!fc2w) return false;
         const auto* fc2b = gb.req(weights, bp + ".mlp.fc2.bias", err);   if (!fc2b) return false;
 
-        const bool needsPad = (padT != 0 || padB != 0 || padL != 0 || padR != 0);
-        std::string xp = needsPad ? gb.padConst(x, { 0, padT, padL, 0, 0, padB, padR, 0 }, 0.0f) : x;
-        if (shift > 0) xp = gb.rollHW(xp, Hp, Wp, -shift, -shift);
-        std::string xn1 = gb.layerNorm(xp, *n1w, *n1b, tag + "_ln1");
+        // 1) LayerNorm on H*W real tokens + append single LayerNorm(0) = norm1.bias sentinel -> 1 Gather for Pad+Roll+Window!
+        std::string xn1Core = gb.layerNorm(x, *n1w, *n1b, tag + "_ln1");
+        std::string n1GatherSrc = xn1Core;
+        if (needsPad) {
+            std::vector<uint16_t> padTok(static_cast<size_t>(2 * C));
+            std::memcpy(padTok.data(), n1b->fp16.data(), static_cast<size_t>(C) * 2);
+            std::memcpy(padTok.data() + C, n1b->fp16.data(), static_cast<size_t>(C) * 2);
+            std::string padTokC = gb.constFp16(padTok, { 2, 1, C }, tag + "_ln1_padtok");
+            n1GatherSrc = gb.addNode("Concat", { xn1Core, padTokC }, "", "", { makeAttrInt("axis", 1) });
+        }
+        std::string n1Win = gb.addNode("Gather", { n1GatherSrc, fwdIdx }, "", tag + "_win_fwd", { makeAttrInt("axis", 1) });
 
-        std::string n1Win = gb.reshape(gb.transpose(gb.reshape(xn1, { 2, nWh, ws, nWw, ws, C }),
-                                                    { 0, 1, 3, 2, 4, 5 }),
-                                       { 2, nW, 49, C });
-
-        std::string f0 = gb.sliceAxes(n1Win, { 0 }, { 1 }, { 0 });
-        std::string f1 = gb.sliceAxes(n1Win, { 1 }, { 2 }, { 0 });
-        std::string n1Swap = gb.addNode("Concat", { f1, f0 }, "", "", { makeAttrInt("axis", 0) });
+        // 2) Fused QKV 2D Gemm with Q pre-scaled by 1/sqrt(hd) (eliminates per-element attention scale Mul + n1Swap!)
+        std::vector<uint16_t> qkvW(static_cast<size_t>(C * 3 * C));
+        for (int64_t r = 0; r < C; ++r) {
+            for (int64_t c = 0; c < C; ++c) {
+                qkvW[static_cast<size_t>(r * 3 * C + c)] = f32ToF16(f16ToF32(qw->fp16[static_cast<size_t>(r * C + c)]) * qScale);
+            }
+            std::memcpy(&qkvW[static_cast<size_t>(r * 3 * C + C)],
+                        &kvw->fp16[static_cast<size_t>(r * 2 * C)],
+                        static_cast<size_t>(2 * C) * sizeof(uint16_t));
+        }
+        std::vector<uint16_t> qkvB(static_cast<size_t>(3 * C));
+        for (int64_t c = 0; c < C; ++c) {
+            qkvB[static_cast<size_t>(c)] = f32ToF16(f16ToF32(qb->fp16[static_cast<size_t>(c)]) * qScale);
+        }
+        std::memcpy(&qkvB[static_cast<size_t>(C)], kvb->fp16.data(), static_cast<size_t>(2 * C) * sizeof(uint16_t));
 
         const int64_t winTokens = 2 * nW * 49;
-        std::string qWin  = gb.linear2D(n1Win,  winTokens, C, C,     *qw,  *qb,  { 2 * nW, 49, numHeads, hd }, tag + "_q");
-        std::string kvWin = gb.linear2D(n1Swap, winTokens, C, 2 * C, *kvw, *kvb, { 2 * nW, 49, 2 * C },        tag + "_kv");
-        std::string kWin  = gb.sliceAxes(kvWin, { 0 }, { C }, { 2 });
-        std::string vWin  = gb.sliceAxes(kvWin, { C }, { 2 * C }, { 2 });
+        std::string qkv = gb.linear2DRaw(n1Win, winTokens, C, 3 * C, qkvW, qkvB, { 2, nW, 49, 3 * C }, tag + "_qkv");
 
-        std::string qH = gb.transpose(qWin, { 0, 2, 1, 3 });
-        std::string kH = gb.transpose(gb.reshape(kWin, { 2 * nW, 49, numHeads, hd }), { 0, 2, 3, 1 });
-        std::string vH = gb.transpose(gb.reshape(vWin, { 2 * nW, 49, numHeads, hd }), { 0, 2, 1, 3 });
+        // Q stays [frame0, frame1]; K & V cross-frame swap [frame1, frame0] directly from QKV slices
+        std::string qSlice = gb.sliceAxes(qkv, { 0 }, { C }, { 3 });
+        std::string k0 = gb.sliceAxes(qkv, { 0, C },     { 1, 2 * C }, { 0, 3 });
+        std::string k1 = gb.sliceAxes(qkv, { 1, C },     { 2, 2 * C }, { 0, 3 });
+        std::string v0 = gb.sliceAxes(qkv, { 0, 2 * C }, { 1, 3 * C }, { 0, 3 });
+        std::string v1 = gb.sliceAxes(qkv, { 1, 2 * C }, { 2, 3 * C }, { 0, 3 });
+        std::string kSwap = gb.addNode("Concat", { k1, k0 }, "", "", { makeAttrInt("axis", 0) });
+        std::string vSwap = gb.addNode("Concat", { v1, v0 }, "", "", { makeAttrInt("axis", 0) });
+
+        std::string qH = gb.transpose(gb.reshape(qSlice, { 2 * nW, 49, numHeads, hd }), { 0, 2, 1, 3 });
+        std::string kH = gb.transpose(gb.reshape(kSwap,  { 2 * nW, 49, numHeads, hd }), { 0, 2, 3, 1 });
+        std::string vH = gb.transpose(gb.reshape(vSwap,  { 2 * nW, 49, numHeads, hd }), { 0, 2, 1, 3 });
 
         std::vector<uint16_t> corSingle, corHeads;
         makeCorEmbedFp16(H, W, padL, padR, padT, padB, shift, numHeads, *cew, *ceb, corSingle, corHeads, ws);
-        std::string corWinC = gb.constFp16(corSingle, { 1, nW, 49, motionDim }, tag + "_cor_win");
+        std::string corWinC = gb.constFp16(corSingle, { 1, nW * 49, motionDim }, tag + "_cor_win");
         std::string corHC   = gb.constFp16(corHeads, { 2 * nW, numHeads, 49, mdH }, tag + "_cor_h");
 
         std::string vCat = gb.addNode("Concat", { vH, corHC }, "", "", { makeAttrInt("axis", 3) });
 
-        std::string logits = gb.addNode("MatMul", { qH, kH });
-        logits = gb.addNode("Mul", { logits, cScale });
-        logits = gb.addNode("Add", { logits, (shift > 0) ? maskS3 : maskS0 });
+        // Q is already scaled by 1/sqrt(hd), so MatMul(qH, kH) feeds straight into Add(mask) -> Softmax!
+        std::string logits = gb.addNode("Add", { gb.addNode("MatMul", { qH, kH }), (shift > 0) ? maskS3 : maskS0 });
         std::string attn = gb.addNode("Softmax", { logits }, "", "", { makeAttrInt("axis", -1) });
 
         std::string outH = gb.addNode("MatMul", { attn, vCat });
-        std::string outFlat = gb.reshape(gb.transpose(outH, { 0, 2, 1, 3 }), { 2, nW, 49, C + motionDim });
-        std::string appWin = gb.sliceAxes(outFlat, { 0 }, { C }, { 3 });
-        std::string motWin = gb.sliceAxes(outFlat, { C }, { C + motionDim }, { 3 });
+        std::string outFlat = gb.reshape(gb.transpose(outH, { 0, 2, 1, 3 }), { 2, nW * 49, C + motionDim });
+        std::string appWin = gb.sliceAxes(outFlat, { 0 }, { C }, { 2 });
+        std::string motWin = gb.sliceAxes(outFlat, { C }, { C + motionDim }, { 2 });
 
-        // Motion branch (2D Gemm + direct unwindow reshape)
+        // 3) Motion branch: Sub(cor) -> 2D Gemm -> 1 Gather for Unwindow+Unroll+Crop (kept flat NHWC until stage end!)
         std::string motDiff = gb.addNode("Sub", { motWin, corWinC });
-        std::string motProj = gb.linear2D(motDiff, winTokens, motionDim, motionDim, *mpw, *mpb,
-                                          { 2, nWh, nWw, ws, ws, motionDim }, tag + "_mproj");
-        std::string motSp = gb.reshape(gb.transpose(motProj, { 0, 1, 3, 2, 4, 5 }),
-                                       { 2, Hp, Wp, motionDim });
-        if (shift > 0) motSp = gb.rollHW(motSp, Hp, Wp, shift, shift);
-        std::string motCrop = needsPad ? gb.sliceAxes(motSp, { padT, padL }, { padT + H, padL + W }, { 1, 2 }) : motSp;
-        motions.push_back(gb.transpose(motCrop, { 0, 3, 1, 2 }));
+        std::string motProj = gb.linear2D(motDiff, winTokens, motionDim, motionDim, *mpw, *mpb, { 2, nW * 49, motionDim }, tag + "_mproj");
+        motions.push_back(gb.addNode("Gather", { motProj, revIdx }, "", tag + "_mot_rev", { makeAttrInt("axis", 1) }));
 
-        // Appearance residual (adds post-norm1 n1Win)
-        std::string appProj = gb.linear2D(appWin, winTokens, C, C, *pw, *pb, { 2, nW, 49, C }, tag + "_aproj");
-        std::string resWin = gb.addNode("Add", { n1Win, appProj });
-        std::string resSp = gb.reshape(gb.transpose(gb.reshape(resWin, { 2, nWh, nWw, ws, ws, C }),
-                                                    { 0, 1, 3, 2, 4, 5 }),
-                                       { 2, Hp, Wp, C });
-        if (shift > 0) resSp = gb.rollHW(resSp, Hp, Wp, shift, shift);
-        std::string xMid = needsPad ? gb.sliceAxes(resSp, { padT, padL }, { padT + H, padL + W }, { 1, 2 }) : resSp;
+        // 4) Appearance branch: 2D Gemm -> 1 Gather for Unwindow+Unroll+Crop -> Add post-norm1 xn1Core!
+        std::string appProj = gb.linear2D(appWin, winTokens, C, C, *pw, *pb, { 2, nW * 49, C }, tag + "_aproj");
+        std::string appRev  = gb.addNode("Gather", { appProj, revIdx }, "", tag + "_app_rev", { makeAttrInt("axis", 1) });
+        std::string xMid    = gb.addNode("Add", { xn1Core, appRev }, "", tag + "_attn_out");
 
-        // MLP: 2D Gemm (fc1) -> DWConv3x3 + fused Gelu -> 2D Gemm (fc2)
+        // 5) MLP: LN2 -> 2D Gemm(fc1) -> DWConv3x3 + fused com.microsoft::FastGelu -> 2D Gemm(fc2) + residual
         const int64_t hwTokens = 2 * H * W;
         std::string xn2 = gb.layerNorm(xMid, *n2w, *n2b, tag + "_ln2");
         std::string fc1 = gb.linear2D(xn2, hwTokens, C, 4 * C, *fc1w, *fc1b, { 2, H, W, 4 * C }, tag + "_fc1");
         std::string dw  = gb.conv2d(gb.transpose(fc1, { 0, 3, 1, 2 }), *dww, dwb, 1, 1, 1, C * 4, tag + "_dw");
-        std::string ge  = gb.transpose(gb.geluTanh(dw, tag + "_gelu"), { 0, 2, 3, 1 });
-        std::string fc2 = gb.linear2D(ge, hwTokens, 4 * C, C, *fc2w, *fc2b, { 2, H, W, C }, tag + "_fc2");
+        std::string ge  = gb.transpose(gb.fastGelu(dw, tag + "_gelu"), { 0, 2, 3, 1 });
+        std::string fc2 = gb.linear2D(ge, hwTokens, 4 * C, C, *fc2w, *fc2b, { 2, H * W, C }, tag + "_fc2");
         x = gb.addNode("Add", { xMid, fc2 }, "", tag + "_out");
     }
 
-    outX = x;
-    outMotCat = gb.addNode("Concat", motions, "", "", { makeAttrInt("axis", 1) });
+    outX = gb.reshape(x, { 2, H, W, C });
+    std::string motFlatCat = gb.addNode("Concat", motions, "", "", { makeAttrInt("axis", 2) });
+    outMotCat = gb.transpose(gb.reshape(motFlatCat, { 2, H, W, 4 * motionDim }), { 0, 3, 1, 2 });
     return true;
 }
 
@@ -852,7 +963,7 @@ bool buildFgxEma32BackboneOnnx(const std::unordered_map<std::string, FgxTensor>&
             makeValueInfo("b4_app_ps", ONNX_FLOAT16, { 2, 16, h2, w2 }),
             makeValueInfo("b5_mot_ps", ONNX_FLOAT16, { 2, 32, h4, w4 }),
             makeValueInfo("b5_app_ps", ONNX_FLOAT16, { 2, 32, h4, w4 }),
-        });
+        }, 17, true);
     return true;
 }
 
@@ -1066,6 +1177,391 @@ bool buildFgxEma32FlowB1Onnx(const std::unordered_map<std::string, FgxTensor>& w
             makeValueInfo("flow", ONNX_FLOAT16, { 1, 8, H, W }),
             makeValueInfo("mask", ONNX_FLOAT16, { 1, 4, H, W }),
         }, 20);
+    return true;
+}
+
+namespace {
+
+std::vector<uint32_t> makeSwinMaskBitset(int64_t H, int64_t W,
+                                         int64_t padL, int64_t padR, int64_t padT, int64_t padB,
+                                         int64_t shift, int64_t ws = 7) {
+    const int64_t Hp = H + padT + padB;
+    const int64_t Wp = W + padL + padR;
+    std::set<int64_t> hc = { 0, padT, Hp - padB, Hp };
+    std::set<int64_t> wc = { 0, padL, Wp - padR, Wp };
+    if (shift > 0) {
+        hc.insert(Hp - ws); hc.insert(Hp - shift);
+        wc.insert(Wp - ws); wc.insert(Wp - shift);
+    }
+    std::vector<int64_t> hCuts(hc.begin(), hc.end());
+    std::vector<int64_t> wCuts(wc.begin(), wc.end());
+    std::vector<int32_t> imgMask(static_cast<size_t>(Hp * Wp), 0);
+    int32_t cnt = 0;
+    for (size_t i = 0; i + 1 < hCuts.size(); ++i) {
+        for (size_t j = 0; j + 1 < wCuts.size(); ++j) {
+            for (int64_t y = hCuts[i]; y < hCuts[i + 1]; ++y) {
+                for (int64_t x = wCuts[j]; x < wCuts[j + 1]; ++x) {
+                    imgMask[static_cast<size_t>(y * Wp + x)] = cnt;
+                }
+            }
+            ++cnt;
+        }
+    }
+    const int64_t nWh = Hp / ws, nWw = Wp / ws, nW = nWh * nWw, N = ws * ws;
+    std::vector<uint32_t> bits(static_cast<size_t>(nW * N * 2), 0u);
+    for (int64_t wy = 0; wy < nWh; ++wy) {
+        for (int64_t wx = 0; wx < nWw; ++wx) {
+            const int64_t wIdx = wy * nWw + wx;
+            int32_t vals[49];
+            for (int64_t ty = 0; ty < ws; ++ty) {
+                for (int64_t tx = 0; tx < ws; ++tx) {
+                    vals[ty * ws + tx] = imgMask[static_cast<size_t>((wy * ws + ty) * Wp + (wx * ws + tx))];
+                }
+            }
+            for (int64_t a = 0; a < N; ++a) {
+                uint32_t lo = 0u, hi = 0u;
+                for (int64_t b = 0; b < N; ++b) {
+                    if (vals[a] != vals[b]) {
+                        if (b < 32) lo |= (1u << uint32_t(b));
+                        else        hi |= (1u << uint32_t(b - 32));
+                    }
+                }
+                const size_t idx = static_cast<size_t>((wIdx * N + a) * 2);
+                bits[idx + 0] = lo;
+                bits[idx + 1] = hi;
+            }
+        }
+    }
+    return bits;
+}
+
+bool emitHybridPreAttn(OnnxBuilder& gb, const std::string& xFlat,
+                       int64_t H, int64_t W,
+                       int64_t padL, int64_t padR, int64_t padT, int64_t padB,
+                       int64_t shift, const std::string& bp,
+                       int64_t C, int64_t numHeads,
+                       const std::unordered_map<std::string, FgxTensor>& weights,
+                       const std::string& outXn1Name, const std::string& outQkvName,
+                       std::string& err) {
+    const int64_t ws = 7;
+    const int64_t Hp = H + padT + padB, Wp = W + padL + padR;
+    const int64_t nW = (Hp / ws) * (Wp / ws);
+    const int64_t hd = C / numHeads;
+    const float qScale = 1.0f / std::sqrt(float(hd));
+    const bool needsPad = (padT != 0 || padB != 0 || padL != 0 || padR != 0);
+
+    const auto* n1w = gb.req(weights, bp + ".norm1.weight", err); if (!n1w) return false;
+    const auto* n1b = gb.req(weights, bp + ".norm1.bias", err);   if (!n1b) return false;
+    const auto* qw  = gb.req(weights, bp + ".attn.q.weight", err); if (!qw) return false;
+    const auto* qb  = gb.req(weights, bp + ".attn.q.bias", err);   if (!qb) return false;
+    const auto* kvw = gb.req(weights, bp + ".attn.kv.weight", err); if (!kvw) return false;
+    const auto* kvb = gb.req(weights, bp + ".attn.kv.bias", err);   if (!kvb) return false;
+
+    std::vector<int32_t> fwdIdx, revIdx;
+    makeWindowGatherIndices(H, W, padL, padR, padT, padB, shift, fwdIdx, revIdx, ws);
+    const std::string fwdC = gb.constI32(fwdIdx, bp + "_fwd");
+
+    std::string xn1 = gb.layerNorm(xFlat, *n1w, *n1b, bp + "_ln1");
+    gb.addNode("Identity", { xn1 }, outXn1Name);
+
+    std::string gatherSrc = xn1;
+    if (needsPad) {
+        std::vector<uint16_t> padTok(static_cast<size_t>(2 * C));
+        std::memcpy(padTok.data(),     n1b->fp16.data(), static_cast<size_t>(C) * 2);
+        std::memcpy(padTok.data() + C, n1b->fp16.data(), static_cast<size_t>(C) * 2);
+        gatherSrc = gb.addNode("Concat", { xn1, gb.constFp16(padTok, { 2, 1, C }, bp + "_padtok") },
+                               "", "", { makeAttrInt("axis", 1) });
+    }
+    std::string n1Win = gb.addNode("Gather", { gatherSrc, fwdC }, "", bp + "_wfwd", { makeAttrInt("axis", 1) });
+
+    std::vector<uint16_t> qkvW(static_cast<size_t>(C * 3 * C));
+    for (int64_t r = 0; r < C; ++r) {
+        for (int64_t c = 0; c < C; ++c) {
+            qkvW[static_cast<size_t>(r * 3 * C + c)] =
+                f32ToF16(f16ToF32(qw->fp16[static_cast<size_t>(r * C + c)]) * qScale);
+        }
+        std::memcpy(&qkvW[static_cast<size_t>(r * 3 * C + C)],
+                    &kvw->fp16[static_cast<size_t>(r * 2 * C)],
+                    static_cast<size_t>(2 * C) * sizeof(uint16_t));
+    }
+    std::vector<uint16_t> qkvB(static_cast<size_t>(3 * C));
+    for (int64_t c = 0; c < C; ++c) {
+        qkvB[static_cast<size_t>(c)] = f32ToF16(f16ToF32(qb->fp16[static_cast<size_t>(c)]) * qScale);
+    }
+    std::memcpy(&qkvB[static_cast<size_t>(C)], kvb->fp16.data(), static_cast<size_t>(2 * C) * sizeof(uint16_t));
+
+    std::string qkv = gb.linear2DRaw(n1Win, 2 * nW * 49, C, 3 * C, qkvW, qkvB, { 2, nW, 49, 3 * C }, bp + "_qkv");
+    gb.addNode("Identity", { qkv }, outQkvName);
+    return true;
+}
+
+bool emitHybridPostAttn(OnnxBuilder& gb,
+                        const std::string& xn1In, const std::string& appWinIn, const std::string& motDiffIn,
+                        int64_t H, int64_t W,
+                        int64_t padL, int64_t padR, int64_t padT, int64_t padB,
+                        int64_t shift, const std::string& bp,
+                        int64_t C, int64_t md,
+                        const std::unordered_map<std::string, FgxTensor>& weights,
+                        std::string& outXFlat, std::string& outMotFlat,
+                        std::string& err) {
+    const int64_t ws = 7;
+    const int64_t Hp = H + padT + padB, Wp = W + padL + padR;
+    const int64_t nW = (Hp / ws) * (Wp / ws);
+    const int64_t winTokens = 2 * nW * 49;
+    const int64_t hwTokens  = 2 * H * W;
+
+    const auto* mpw  = gb.req(weights, bp + ".attn.motion_proj.weight", err); if (!mpw) return false;
+    const auto* mpb  = gb.req(weights, bp + ".attn.motion_proj.bias", err);   if (!mpb) return false;
+    const auto* pw   = gb.req(weights, bp + ".attn.proj.weight", err); if (!pw) return false;
+    const auto* pb   = gb.req(weights, bp + ".attn.proj.bias", err);   if (!pb) return false;
+    const auto* n2w  = gb.req(weights, bp + ".norm2.weight", err); if (!n2w) return false;
+    const auto* n2b  = gb.req(weights, bp + ".norm2.bias", err);   if (!n2b) return false;
+    const auto* fc1w = gb.req(weights, bp + ".mlp.fc1.weight", err); if (!fc1w) return false;
+    const auto* fc1b = gb.req(weights, bp + ".mlp.fc1.bias", err);   if (!fc1b) return false;
+    const auto* dww  = gb.req(weights, bp + ".mlp.dwconv.dwconv.weight", err); if (!dww) return false;
+    const auto* dwb  = gb.req(weights, bp + ".mlp.dwconv.dwconv.bias", err);   if (!dwb) return false;
+    const auto* fc2w = gb.req(weights, bp + ".mlp.fc2.weight", err); if (!fc2w) return false;
+    const auto* fc2b = gb.req(weights, bp + ".mlp.fc2.bias", err);   if (!fc2b) return false;
+
+    std::vector<int32_t> fwdIdx, revIdx;
+    makeWindowGatherIndices(H, W, padL, padR, padT, padB, shift, fwdIdx, revIdx, ws);
+    const std::string revC = gb.constI32(revIdx, bp + "_rev");
+
+    std::string motProj = gb.linear2D(motDiffIn, winTokens, md, md, *mpw, *mpb, { 2, nW * 49, md }, bp + "_mproj");
+    outMotFlat = gb.addNode("Gather", { motProj, revC }, "", bp + "_mrev", { makeAttrInt("axis", 1) });
+
+    std::string appProj = gb.linear2D(appWinIn, winTokens, C, C, *pw, *pb, { 2, nW * 49, C }, bp + "_aproj");
+    std::string appRev  = gb.addNode("Gather", { appProj, revC }, "", bp + "_arev", { makeAttrInt("axis", 1) });
+    std::string xMid    = gb.addNode("Add", { xn1In, appRev }, "", bp + "_attno");
+
+    std::string xn2 = gb.layerNorm(xMid, *n2w, *n2b, bp + "_ln2");
+    std::string fc1 = gb.linear2D(xn2, hwTokens, C, 4 * C, *fc1w, *fc1b, { 2, H, W, 4 * C }, bp + "_fc1");
+    std::string dw  = gb.conv2d(gb.transpose(fc1, { 0, 3, 1, 2 }), *dww, dwb, 1, 1, 1, C * 4, bp + "_dw");
+    std::string ge  = gb.transpose(gb.fastGelu(dw, bp + "_gelu"), { 0, 2, 3, 1 });
+    std::string fc2 = gb.linear2D(ge, hwTokens, 4 * C, C, *fc2w, *fc2b, { 2, H * W, C }, bp + "_fc2");
+    outXFlat = gb.addNode("Add", { xMid, fc2 }, "", bp + "_out");
+    return true;
+}
+
+} // namespace
+
+bool buildFgxEma32HybridBackbone(const std::unordered_map<std::string, FgxTensor>& weights,
+                                 uint32_t padH, uint32_t padW,
+                                 FgxHybridBackbonePlan& outPlan,
+                                 std::string& error) {
+    const int64_t H = int64_t(padH), W = int64_t(padW);
+    const int64_t h2 = H / 2, w2 = W / 2;
+    const int64_t h4 = H / 4, w4 = W / 4;
+    const int64_t H4 = H / 8, W4 = W / 8;
+    const int64_t H5 = H / 16, W5 = W / 16;
+    const int64_t ws = 7;
+
+    const int64_t Hp4 = ((H4 + ws - 1) / ws) * ws, Wp4 = ((W4 + ws - 1) / ws) * ws;
+    const int64_t pT4 = (Hp4 - H4) / 2, pB4 = Hp4 - H4 - pT4;
+    const int64_t pL4 = (Wp4 - W4) / 2, pR4 = Wp4 - W4 - pL4;
+    const int64_t nW4 = (Hp4 / ws) * (Wp4 / ws);
+
+    const int64_t Hp5 = ((H5 + ws - 1) / ws) * ws, Wp5 = ((W5 + ws - 1) / ws) * ws;
+    const int64_t pT5 = (Hp5 - H5) / 2, pB5 = Hp5 - H5 - pT5;
+    const int64_t pL5 = (Wp5 - W5) / 2, pR5 = Wp5 - W5 - pL5;
+    const int64_t nW5 = (Hp5 / ws) * (Wp5 / ws);
+
+    outPlan.b4NW = static_cast<uint32_t>(nW4);
+    outPlan.b5NW = static_cast<uint32_t>(nW5);
+    outPlan.b4MaskBits[0] = makeSwinMaskBitset(H4, W4, pL4, pR4, pT4, pB4, 0, ws);
+    outPlan.b4MaskBits[1] = makeSwinMaskBitset(H4, W4, pL4, pR4, pT4, pB4, 3, ws);
+    outPlan.b5MaskBits[0] = makeSwinMaskBitset(H5, W5, pL5, pR5, pT5, pB5, 0, ws);
+    outPlan.b5MaskBits[1] = makeSwinMaskBitset(H5, W5, pL5, pR5, pT5, pB5, 3, ws);
+
+    // Precompute cor_embed FP16 tables for all 8 attention blocks
+    for (int bi = 0; bi < 4; ++bi) {
+        const int64_t shift = (bi % 2 == 1) ? 3 : 0;
+        std::vector<uint16_t> unusedHeads;
+        const std::string p4 = "feature_bone.block4." + std::to_string(bi);
+        auto itW4 = weights.find(p4 + ".attn.cor_embed.weight");
+        auto itB4 = weights.find(p4 + ".attn.cor_embed.bias");
+        if (itW4 == weights.end() || itB4 == weights.end()) { error = "Missing block4 cor_embed"; return false; }
+        makeCorEmbedFp16(H4, W4, pL4, pR4, pT4, pB4, shift, 8, itW4->second, itB4->second, outPlan.b4CorFp16[bi], unusedHeads, ws);
+
+        const std::string p5 = "feature_bone.block5." + std::to_string(bi);
+        auto itW5 = weights.find(p5 + ".attn.cor_embed.weight");
+        auto itB5 = weights.find(p5 + ".attn.cor_embed.bias");
+        if (itW5 == weights.end() || itB5 == weights.end()) { error = "Missing block5 cor_embed"; return false; }
+        makeCorEmbedFp16(H5, W5, pL5, pR5, pT5, pB5, shift, 16, itW5->second, itB5->second, outPlan.b5CorFp16[bi], unusedHeads, ws);
+    }
+
+    // Segment 0: Stem (block1..3) + patch_embed4 + block4.0 pre-attn
+    {
+        OnnxBuilder gb("s0_");
+        std::string f1 = gb.convPrelu("imgs_pad", weights, "feature_bone.block1.conv.0.weight", "feature_bone.block1.conv.0.bias", "feature_bone.block1.conv.1.weight", 1, "b1_c0", error); if (f1.empty()) return false;
+        f1 = gb.convPrelu(f1, weights, "feature_bone.block1.conv.2.weight", "feature_bone.block1.conv.2.bias", "feature_bone.block1.conv.3.weight", 1, "b1_c1", error); if (f1.empty()) return false;
+        std::string f2 = gb.convPrelu(f1, weights, "feature_bone.patch_embed2.0.weight", "feature_bone.patch_embed2.0.bias", "feature_bone.patch_embed2.1.weight", 2, "pe2", error); if (f2.empty()) return false;
+        f2 = gb.convPrelu(f2, weights, "feature_bone.block2.conv.0.weight", "feature_bone.block2.conv.0.bias", "feature_bone.block2.conv.1.weight", 1, "b2_c0", error); if (f2.empty()) return false;
+        f2 = gb.convPrelu(f2, weights, "feature_bone.block2.conv.2.weight", "feature_bone.block2.conv.2.bias", "feature_bone.block2.conv.3.weight", 1, "b2_c1", error); if (f2.empty()) return false;
+        std::string f3 = gb.convPrelu(f2, weights, "feature_bone.patch_embed3.0.weight", "feature_bone.patch_embed3.0.bias", "feature_bone.patch_embed3.1.weight", 2, "pe3", error); if (f3.empty()) return false;
+        f3 = gb.convPrelu(f3, weights, "feature_bone.block3.conv.0.weight", "feature_bone.block3.conv.0.bias", "feature_bone.block3.conv.1.weight", 1, "b3_c0", error); if (f3.empty()) return false;
+        f3 = gb.convPrelu(f3, weights, "feature_bone.block3.conv.2.weight", "feature_bone.block3.conv.2.bias", "feature_bone.block3.conv.3.weight", 1, "b3_c1", error); if (f3.empty()) return false;
+
+        struct BranchSpec { std::string src; int idx; int64_t stride; int64_t dil; };
+        const BranchSpec specs[7] = {
+            { f3, 0, 2, 1 }, { f2, 1, 4, 1 }, { f2, 2, 4, 2 },
+            { f1, 3, 8, 1 }, { f1, 4, 8, 2 }, { f1, 5, 8, 3 }, { f1, 6, 8, 4 },
+        };
+        std::vector<std::string> branches;
+        for (const auto& s : specs) {
+            const std::string kp = "feature_bone.patch_embed4.layers." + std::to_string(s.idx);
+            const auto* wt = gb.req(weights, kp + ".weight", error); if (!wt) return false;
+            const auto* bt = gb.req(weights, kp + ".bias", error);   if (!bt) return false;
+            branches.push_back(gb.conv2d(s.src, *wt, bt, s.stride, s.dil, s.dil, 1, "pe4_l" + std::to_string(s.idx)));
+        }
+        std::string p4Cat = gb.addNode("Concat", branches, "", "", { makeAttrInt("axis", 1) });
+        const auto* p4pw = gb.req(weights, "feature_bone.patch_embed4.proj.weight", error); if (!p4pw) return false;
+        const auto* p4pb = gb.req(weights, "feature_bone.patch_embed4.proj.bias", error);   if (!p4pb) return false;
+        const auto* p4nw = gb.req(weights, "feature_bone.patch_embed4.norm.weight", error); if (!p4nw) return false;
+        const auto* p4nb = gb.req(weights, "feature_bone.patch_embed4.norm.bias", error);   if (!p4nb) return false;
+        std::string p4Proj = gb.conv2d(p4Cat, *p4pw, p4pb, 1, 0, 1, 1, "pe4_proj");
+        std::string p4Norm = gb.layerNorm(gb.reshape(gb.transpose(p4Proj, { 0, 2, 3, 1 }), { 2, H4 * W4, 256 }), *p4nw, *p4nb, "pe4_ln");
+
+        if (!emitHybridPreAttn(gb, p4Norm, H4, W4, pL4, pR4, pT4, pB4, 0, "feature_bone.block4.0", 256, 8,
+                               weights, "xn1_out", "qkv_out", error)) return false;
+
+        outPlan.segOnnx[0] = gb.serializeModel("vfg_bb_s0",
+            { makeValueInfo("imgs_pad", ONNX_FLOAT16, { 2, 3, H, W }) },
+            {
+                makeValueInfo("xn1_out", ONNX_FLOAT16, { 2, H4 * W4, 256 }),
+                makeValueInfo("qkv_out", ONNX_FLOAT16, { 2, nW4, 49, 768 }),
+            }, 17, true);
+    }
+
+    // Segments 1..3: block4.(k-1) post-attn + block4.k pre-attn
+    for (int k = 1; k <= 3; ++k) {
+        OnnxBuilder gb("s" + std::to_string(k) + "_");
+        std::string xNext, motFlat;
+        if (!emitHybridPostAttn(gb, "xn1_in", "app_win", "mot_diff",
+                                H4, W4, pL4, pR4, pT4, pB4, ((k - 1) % 2 == 1) ? 3 : 0,
+                                "feature_bone.block4." + std::to_string(k - 1), 256, 64,
+                                weights, xNext, motFlat, error)) return false;
+        gb.addNode("Identity", { motFlat }, "mot_out");
+        if (!emitHybridPreAttn(gb, xNext, H4, W4, pL4, pR4, pT4, pB4, (k % 2 == 1) ? 3 : 0,
+                               "feature_bone.block4." + std::to_string(k), 256, 8,
+                               weights, "xn1_out", "qkv_out", error)) return false;
+
+        outPlan.segOnnx[k] = gb.serializeModel("vfg_bb_s" + std::to_string(k),
+            {
+                makeValueInfo("xn1_in",   ONNX_FLOAT16, { 2, H4 * W4, 256 }),
+                makeValueInfo("app_win",  ONNX_FLOAT16, { 2, nW4 * 49, 256 }),
+                makeValueInfo("mot_diff", ONNX_FLOAT16, { 2, nW4 * 49, 64 }),
+            },
+            {
+                makeValueInfo("mot_out", ONNX_FLOAT16, { 2, H4 * W4, 64 }),
+                makeValueInfo("xn1_out", ONNX_FLOAT16, { 2, H4 * W4, 256 }),
+                makeValueInfo("qkv_out", ONNX_FLOAT16, { 2, nW4, 49, 768 }),
+            }, 17, true);
+    }
+
+    // Segment 4: block4.3 post-attn + norm4 + PS2x2(b4_mot/app) + patch_embed5 + block5.0 pre-attn
+    {
+        OnnxBuilder gb("s4_");
+        std::string x4End, mot3;
+        if (!emitHybridPostAttn(gb, "xn1_in", "app_win", "mot_diff",
+                                H4, W4, pL4, pR4, pT4, pB4, 3, "feature_bone.block4.3", 256, 64,
+                                weights, x4End, mot3, error)) return false;
+
+        std::string mot4Cat = gb.addNode("Concat", { "mot0", "mot1", "mot2", mot3 }, "", "", { makeAttrInt("axis", 2) });
+        std::string b4MotNchw = gb.transpose(gb.reshape(mot4Cat, { 2, H4, W4, 256 }), { 0, 3, 1, 2 });
+        gb.addNode("Identity", { gb.ps2Ps2(b4MotNchw) }, "b4_mot_ps");
+
+        const auto* n4w = gb.req(weights, "feature_bone.norm4.weight", error); if (!n4w) return false;
+        const auto* n4b = gb.req(weights, "feature_bone.norm4.bias", error);   if (!n4b) return false;
+        std::string b4AppNchw = gb.transpose(gb.reshape(gb.layerNorm(x4End, *n4w, *n4b, "norm4"), { 2, H4, W4, 256 }), { 0, 3, 1, 2 });
+        gb.addNode("Identity", { gb.ps2Ps2(b4AppNchw) }, "b4_app_ps");
+
+        const auto* p5pw = gb.req(weights, "feature_bone.patch_embed5.proj.weight", error); if (!p5pw) return false;
+        const auto* p5pb = gb.req(weights, "feature_bone.patch_embed5.proj.bias", error);   if (!p5pb) return false;
+        const auto* p5nw = gb.req(weights, "feature_bone.patch_embed5.norm.weight", error); if (!p5nw) return false;
+        const auto* p5nb = gb.req(weights, "feature_bone.patch_embed5.norm.bias", error);   if (!p5nb) return false;
+        std::string p5Conv = gb.conv2d(b4AppNchw, *p5pw, p5pb, 2, 1, 1, 1, "pe5_proj");
+        std::string p5Norm = gb.layerNorm(gb.reshape(gb.transpose(p5Conv, { 0, 2, 3, 1 }), { 2, H5 * W5, 512 }), *p5nw, *p5nb, "pe5_ln");
+
+        if (!emitHybridPreAttn(gb, p5Norm, H5, W5, pL5, pR5, pT5, pB5, 0, "feature_bone.block5.0", 512, 16,
+                               weights, "xn1_out", "qkv_out", error)) return false;
+
+        outPlan.segOnnx[4] = gb.serializeModel("vfg_bb_s4",
+            {
+                makeValueInfo("xn1_in",   ONNX_FLOAT16, { 2, H4 * W4, 256 }),
+                makeValueInfo("app_win",  ONNX_FLOAT16, { 2, nW4 * 49, 256 }),
+                makeValueInfo("mot_diff", ONNX_FLOAT16, { 2, nW4 * 49, 64 }),
+                makeValueInfo("mot0",     ONNX_FLOAT16, { 2, H4 * W4, 64 }),
+                makeValueInfo("mot1",     ONNX_FLOAT16, { 2, H4 * W4, 64 }),
+                makeValueInfo("mot2",     ONNX_FLOAT16, { 2, H4 * W4, 64 }),
+            },
+            {
+                makeValueInfo("b4_mot_ps", ONNX_FLOAT16, { 2, 16, h2, w2 }),
+                makeValueInfo("b4_app_ps", ONNX_FLOAT16, { 2, 16, h2, w2 }),
+                makeValueInfo("xn1_out",   ONNX_FLOAT16, { 2, H5 * W5, 512 }),
+                makeValueInfo("qkv_out",   ONNX_FLOAT16, { 2, nW5, 49, 1536 }),
+            }, 17, true);
+    }
+
+    // Segments 5..7: block5.(k-1) post-attn + block5.k pre-attn
+    for (int k = 1; k <= 3; ++k) {
+        const int segIdx = 4 + k;
+        OnnxBuilder gb("s" + std::to_string(segIdx) + "_");
+        std::string xNext, motFlat;
+        if (!emitHybridPostAttn(gb, "xn1_in", "app_win", "mot_diff",
+                                H5, W5, pL5, pR5, pT5, pB5, ((k - 1) % 2 == 1) ? 3 : 0,
+                                "feature_bone.block5." + std::to_string(k - 1), 512, 128,
+                                weights, xNext, motFlat, error)) return false;
+        gb.addNode("Identity", { motFlat }, "mot_out");
+        if (!emitHybridPreAttn(gb, xNext, H5, W5, pL5, pR5, pT5, pB5, (k % 2 == 1) ? 3 : 0,
+                               "feature_bone.block5." + std::to_string(k), 512, 16,
+                               weights, "xn1_out", "qkv_out", error)) return false;
+
+        outPlan.segOnnx[segIdx] = gb.serializeModel("vfg_bb_s" + std::to_string(segIdx),
+            {
+                makeValueInfo("xn1_in",   ONNX_FLOAT16, { 2, H5 * W5, 512 }),
+                makeValueInfo("app_win",  ONNX_FLOAT16, { 2, nW5 * 49, 512 }),
+                makeValueInfo("mot_diff", ONNX_FLOAT16, { 2, nW5 * 49, 128 }),
+            },
+            {
+                makeValueInfo("mot_out", ONNX_FLOAT16, { 2, H5 * W5, 128 }),
+                makeValueInfo("xn1_out", ONNX_FLOAT16, { 2, H5 * W5, 512 }),
+                makeValueInfo("qkv_out", ONNX_FLOAT16, { 2, nW5, 49, 1536 }),
+            }, 17, true);
+    }
+
+    // Segment 8: block5.3 post-attn + norm5 + PS2x2(b5_mot/app)
+    {
+        OnnxBuilder gb("s8_");
+        std::string x5End, mot3;
+        if (!emitHybridPostAttn(gb, "xn1_in", "app_win", "mot_diff",
+                                H5, W5, pL5, pR5, pT5, pB5, 3, "feature_bone.block5.3", 512, 128,
+                                weights, x5End, mot3, error)) return false;
+
+        std::string mot5Cat = gb.addNode("Concat", { "mot0", "mot1", "mot2", mot3 }, "", "", { makeAttrInt("axis", 2) });
+        std::string b5MotNchw = gb.transpose(gb.reshape(mot5Cat, { 2, H5, W5, 512 }), { 0, 3, 1, 2 });
+        gb.addNode("Identity", { gb.ps2Ps2(b5MotNchw) }, "b5_mot_ps");
+
+        const auto* n5w = gb.req(weights, "feature_bone.norm5.weight", error); if (!n5w) return false;
+        const auto* n5b = gb.req(weights, "feature_bone.norm5.bias", error);   if (!n5b) return false;
+        std::string b5AppNchw = gb.transpose(gb.reshape(gb.layerNorm(x5End, *n5w, *n5b, "norm5"), { 2, H5, W5, 512 }), { 0, 3, 1, 2 });
+        gb.addNode("Identity", { gb.ps2Ps2(b5AppNchw) }, "b5_app_ps");
+
+        outPlan.segOnnx[8] = gb.serializeModel("vfg_bb_s8",
+            {
+                makeValueInfo("xn1_in",   ONNX_FLOAT16, { 2, H5 * W5, 512 }),
+                makeValueInfo("app_win",  ONNX_FLOAT16, { 2, nW5 * 49, 512 }),
+                makeValueInfo("mot_diff", ONNX_FLOAT16, { 2, nW5 * 49, 128 }),
+                makeValueInfo("mot0",     ONNX_FLOAT16, { 2, H5 * W5, 128 }),
+                makeValueInfo("mot1",     ONNX_FLOAT16, { 2, H5 * W5, 128 }),
+                makeValueInfo("mot2",     ONNX_FLOAT16, { 2, H5 * W5, 128 }),
+            },
+            {
+                makeValueInfo("b5_mot_ps", ONNX_FLOAT16, { 2, 32, h4, w4 }),
+                makeValueInfo("b5_app_ps", ONNX_FLOAT16, { 2, 32, h4, w4 }),
+            }, 17, true);
+    }
+
     return true;
 }
 

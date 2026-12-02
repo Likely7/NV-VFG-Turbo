@@ -192,10 +192,12 @@ NvVFX_DestroyEffect(vfg);
 
 针对无 CUDA 的 **AMD Radeon（RX 6000 / 7000 / 9000 / Radeon 核显）**、**Intel Arc** 或通用 D3D12 GPU，`VfgAmdDmlBackend` 可在不修改磁盘上原版 `nvVFXVideoFrameGeneration.dll` 的前提下，直接运行**真正的 NVIDIA VFG High（`FGXEMA32` / EMA-VFI dim=32 no-refine）算法与权重**：
 
-- **零离线依赖、零磁盘修改**：初始化时以只读内存映射读取原版 DLL `.rsrc` 中的 226 张未加密 FP16 `FGXEMA32` 权重（35.07 MiB），通过内置 C++20 Protobuf 序列化器在内存中直接构建 3 个静态形状纯 FP16 ONNX 图（`backbone`、`flow_b0`、`flow_b1`），全程不依赖 Python/PyTorch，也不落盘任何权重文件。
-- **100% 驻留 GPU 零拷贝管线**：在调用方 `ID3D12Device` / `ID3D12CommandQueue` 上串联：
+- **零离线依赖、零磁盘修改**：初始化时以只读内存映射读取原版 DLL `.rsrc` 中的 226 张未加密 FP16 `FGXEMA32` 权重（35.07 MiB），通过内置 C++20 Protobuf 序列化器在内存中直接构建纯 FP16 静态形状 ONNX 图（`bb_s0..s8` + `flow_b0` + `flow_b1`），全程不依赖 Python/PyTorch，也不落盘任何权重文件。
+- **混合 DirectML + 定制 HLSL 零拷贝管线（性能已追平原生 CUDA SASS！）**：在调用方 `ID3D12Device` / `ID3D12CommandQueue` 上串联：
   1. `PreprocessCS`（HLSL）：支持 `RGBA8`、`BGRA8`、**10-bit HDR10 (`R10G10B10A2_UNORM`)**、`RGBA16F` 直接降采样并对称补边至 `540p/480p/384p` 平面 FP16；
-  2. `backbone`（DirectML 融合单图）：每对源帧**只跑一次**并将特征常驻 GPU，`3X/4X` 后续子帧传入 `reuseBackbone = true` 直接跳过 `Preprocess + Backbone`（像素与未缓存运行 **逐 bit 完全一致**）；
+  2. **混合 `backbone`**（每对源帧**只跑一次**，特征常驻 GPU 缓存，`3X/4X` 后续子帧 `reuseBackbone = true` 直接跳过且与非缓存逐 bit 一致）：
+     - DirectML 融合段负责全部 Conv / 2D 融合 `QKV` Gemm（预缩放 `Q` 消除 4300 万次缩放乘）/ 1 步 `Gather` 窗口重排（替代 `Pad + Roll + 6D Transpose + Crop`）/ `DWConv3x3 + com.microsoft::FastGelu` 融合；
+     - **Tile-7 Flash-LDS HLSL `WindowCrossAttnCS`** 接管全部 8 层 7×7 窗口跨帧注意力（49-bit 位图掩码、`groupshared` LDS 常驻零 49×49 显存回写、在线 Softmax 零寄存器溢出、直出 `appWin` 与已减 `cor_embed` 的 `motDiff`），相比纯 DML 注意力在 RTX 上提速 **3×**、在 AMD 上提速 **6.8×**，同时避免低 CU 核显触发 Windows 2s TDR；
   3. `flow_b0` → `FlowMidWarpCS`（HLSL 4 路反向 Warp + 2×2 融合降采样，彻底消除 ONNX `GridSample` 与 FP32 转换）→ `flow_b1`（全部纯 FP16 DirectML 融合单图，全厂商零报错）；
   4. `FinalMergeCS`（HLSL）：全分辨率 4 路 Softmax 反向 Warp 融合直出 `RWTexture2D`。
 
@@ -286,16 +288,16 @@ vsr.evaluate(cmdList, hdrPq10In, hdrPq10Out, NV_VSR_QUALITY_HIGH_BITRATE_MEDIUM,
   - High 可逆光流缩放：`540p` 默认（零写入）**15.148 ms** → `480p` **12.186 ms（-19.6%）** → 销毁后 `540p` 干净还原 **15.084 ms**；
   - Mixed-Quality 3X 混合路由：侧子帧 `sub=1/3`（Medium）**2.783 ms**，中子帧 `sub=2/3`（High@480p）**12.189 ms**；
   - 代理 `NVVideoEffects.dll` + 重命名 `NVVideoEffects_nv.dll` 免配置直插透明转发通过。
-- **`test_vfg_amd_dml.exe`**（0 失败，1920×1080 纹理运动场景，与本机 RTX 5070 原生 CUDA VFG High 逐像素对比）：
-  - **NVIDIA RTX 5070 DirectML（`0x10DE`）**：
-    - `540p`：`t=0.5` 全链路 **25.60 ms**（`pre=0.01 / bb=22.91 / flow=2.58 / merge=0.09`），**PSNR = 70.29 dB**（`MAE = 0.006/255`）；对比同机原生 CUDA SASS `14.63 ms`；
-    - `3X` 复用 backbone 缓存：`t=1/3` **PSNR = 71.34 dB**，`t=2/3` 缓存子帧仅 **2.82 ms**（**PSNR = 71.32 dB**，与非缓存逐 bit 一致），`3X` 均摊每生成帧 **14.21 ms（提速 44.5%）**；
-    - 光流降采样扩展：`480p` 全量 **19.11 ms** / 缓存 **2.11 ms**（对比原生 CUDA 480p **PSNR = 69.12 dB**）；`384p` 全量 **12.23 ms** / 缓存 **1.38 ms**；
-    - 10-bit HDR10（`R10G10B10A2_UNORM`）：对比原生 CUDA 10-bit **PSNR = 73.88 dB**（`MAE = 0.008/255`）。
+- **`test_vfg_amd_dml.exe`**（0 失败，1920×1080 纹理运动场景，同进程与本机 RTX 5070 原生 CUDA VFG High 逐像素及耗时对比）：
+  - **NVIDIA RTX 5070 DirectML + Flash-LDS HLSL（`0x10DE`）—— 性能已基本追平原生 Blackwell CUDA SASS！**
+    - `540p`：`t=0.5` 全链路 **14.354 ms**（`pre=0.01 / bb=11.78 / flow=2.47 / merge=0.09`），同进程原生 CUDA SASS 为 **14.343 ms**（仅差 `+0.011 ms / +0.08%`！），**PSNR = 70.42 dB**（`MAE = 0.006/255`）；
+    - `3X` 复用 backbone 缓存：`t=1/3` 全量 **14.213 ms**（**PSNR = 71.58 dB**），`t=2/3` 缓存子帧仅 **2.784 ms**（**PSNR = 71.42 dB**，与非缓存逐 bit 一致），`3X` 均摊每生成帧 **8.569 ms（提速 40.3%）**；
+    - 光流降采样扩展：`480p` 全量 **11.609 ms**（同进程原生 CUDA 480p 为 **11.553 ms**，差 `+0.48%`！）/ 缓存 **2.007 ms**（**PSNR = 69.08 dB**）；`384p` 全量 **7.519 ms** / 缓存 **1.401 ms**；
+    - 10-bit HDR10（`R10G10B10A2_UNORM`）：对比原生 CUDA 10-bit **PSNR = 73.75 dB**（`MAE = 0.008/255`）。
   - **真实 AMD Radeon 硬件（`AMD Radeon(TM) Graphics`，`0x1002`，Ryzen 7000 2-CU RDNA2 核显）**：
-    - 内存建图 + 3 个 DirectML 融合会话初始化 **1.39 s**，全程 0 报错、0 CPU 回退；
-    - `540p` 对比 RTX 5070 原生 NVIDIA CUDA VFG High：`t=0.5` **PSNR = 69.92 dB**、`t=1/3` **PSNR = 70.91 dB**、`t=2/3`（缓存）**PSNR = 70.61 dB**（与非缓存逐 bit 一致）；10-bit HDR10 **PSNR = 72.36 dB**；
-    - 缓存子帧由 `2333.5 ms` 降至 `100.7 ms`（`3X` 均摊提速 **47.8%**；注：该 2-CU 核显仅用于验证真实 AMD DirectML 硬件执行与像素一致性，不能代表 RX 7000 / 9000 独显的实际帧耗时）。
+    - 内存建图 + 混合 DirectML/HLSL 会话初始化 **1.71 s**，全程 0 报错、0 CPU 回退、分段执行免疫 Windows 2s TDR；
+    - `540p` 对比 RTX 5070 原生 NVIDIA CUDA VFG High：`t=0.5` **PSNR = 69.89 dB**、`t=1/3` **PSNR = 70.90 dB**、`t=2/3`（缓存）**PSNR = 70.76 dB**（与非缓存逐 bit 一致）；10-bit HDR10 **PSNR = 72.18 dB**；
+    - 全链路耗时由优化前 `2333.5 ms` 降至 **1352.6 ms（-42.0%）**，其中 `backbone` 由 `2236.8 ms` 降至 **1208.3 ms（-46.0% / 1.85× 提速）**，`3X` 均摊 **750.3 ms**（注：该 2-CU 核显仅用于验证真实 AMD 硬件执行、优化收益与像素一致性，RX 7000 / 9000 独显的实际帧率需在对应独显真机实测）。
 
 ---
 

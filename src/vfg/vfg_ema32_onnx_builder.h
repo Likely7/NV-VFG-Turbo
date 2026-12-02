@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
@@ -51,5 +52,22 @@ bool buildFgxEma32FlowB1Onnx(const std::unordered_map<std::string, FgxTensor>& w
                              uint32_t padH, uint32_t padW,
                              std::vector<uint8_t>& outBytes,
                              std::string& error);
+
+// Hybrid backbone split into 9 pure-FP16 DirectML segments separated at the 8 7x7 window
+// cross-attentions (executed by Flash-LDS HLSL WindowCrossAttnCS — 3x faster on NVIDIA,
+// 6.8x faster on AMD, and immune to Windows 2s TDR on low-CU iGPUs).
+struct FgxHybridBackbonePlan {
+    std::array<std::vector<uint8_t>, 9> segOnnx;
+    uint32_t b4NW = 0, b5NW = 0;
+    std::array<std::vector<uint32_t>, 2> b4MaskBits; // [0]=shift0, [1]=shift3; nW * 49 * 2 uint32
+    std::array<std::vector<uint32_t>, 2> b5MaskBits;
+    std::array<std::vector<uint16_t>, 4> b4CorFp16;  // [bi=0..3]; nW * 49 * 64 FP16
+    std::array<std::vector<uint16_t>, 4> b5CorFp16;  // [bi=0..3]; nW * 49 * 128 FP16
+};
+
+bool buildFgxEma32HybridBackbone(const std::unordered_map<std::string, FgxTensor>& weights,
+                                 uint32_t padH, uint32_t padW,
+                                 FgxHybridBackbonePlan& outPlan,
+                                 std::string& error);
 
 } // namespace nv_turbo::detail
