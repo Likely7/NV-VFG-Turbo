@@ -30,19 +30,24 @@ NV-VFG-Turbo/
 │   ├── nv_vfg_turbo/
 │   │   ├── nvVFXVideoFrameGeneration_turbo.h  # Drop-in NvVFX_* C API + 全部 Turbo 扩展参数与能力探测
 │   │   ├── nv_vfg_turbo.hpp                   # C++20 RAII 封装
-│   │   └── nv_vfg_d3d12_bridge.h              # 可选：D3D12 <-> CUDA 零拷贝共享纹理桥接
+│   │   ├── nv_vfg_d3d12_bridge.h              # 可选：D3D12 <-> CUDA 零拷贝共享纹理桥接
+│   │   └── nv_vfg_amd_dml.h                   # AMD/跨显卡 DirectML + HLSL VFG High (FGXEMA32) 后端
 │   └── nv_vsr_turbo/
 │       ├── nvsdk_ngx_vsr_turbo.h              # Drop-in NGX VSR 1.8.3.0 常量 + 独立零依赖 D3D12 C API
 │       └── nv_vsr_turbo.hpp                   # C++20 RAII 封装
 ├── src/
 │   ├── common/                                # Windows CNG SHA-256 校验 + 动态 nvcuda.dll 加载器
-│   ├── vfg/                                   # VFG 静态/代理核心 + 高档分辨率控制 + RTX 30 兼容 + D3D12 桥
+│   ├── vfg/                                   # VFG 静态/代理核心 + 高档分辨率控制 + RTX 30 兼容 + D3D12 桥 + AMD DML 后端
 │   └── vsr/                                   # 原生 D3D12 NGX VSR 1.8.3.0 加载器（动态 _nvngx.dll）
+├── third_party/ort_dml_headers/               # MIT 许可 ONNX Runtime / DirectML 头文件（运行时动态加载 DLL）
+├── tools/
+│   └── export_vfg_ema32_onnx.py               # 可选离线脚本：从原版 DLL 导出静态 FP16 ONNX 用于排查/调试
 ├── samples/
 │   ├── vfg_quickstart.cpp                     # VFG 快速上手示例
 │   └── vsr_quickstart.cpp                     # VSR 快速上手示例
 └── tests/
     ├── test_vfg_turbo.cpp                     # 真实 GPU 验证（签名/SHA-256/中档/高档/还原/混合3X/代理DLL）
+    ├── test_vfg_amd_dml.cpp                   # 真实多卡验证（RTX 5070 CUDA 真值 vs RTX DML vs 实机 AMD Radeon）
     └── test_vsr_turbo.cpp                     # 真实 GPU 验证（全部5家族/ModelStrength像素差/PQ10高光）
 ```
 
@@ -76,9 +81,10 @@ cmake --build build --parallel
 - `build/nv_vfg_turbo_static.lib`：VFG 静态 Drop-in Shim 库（**推荐**，所有磁盘 DLL 100% 保留 NVIDIA 原生签名）
 - `build/proxy/NVVideoEffects.dll`：VFG 代理 DLL（给非 C++ 或免重编项目直接调用）
 - `build/nv_vfg_d3d12_bridge.lib`：可选 D3D12↔CUDA 共享桥接库
+- `build/nv_vfg_amd_dml.lib`：AMD / 跨显卡 DirectML + HLSL 后端（运行原版 VFG High `FGXEMA32`）
 - `build/nv_vsr_turbo_static.lib` / `build/nv_vsr_turbo.dll`：VSR 1.8.3.0 静态库 / 动态库
 
-运行实机 GPU 验收测试（将 `<RUNTIME_DIR>` 替换为您本地存放原版 NVIDIA DLL 的目录）：
+运行实机 GPU 验收测试（将 `<RUNTIME_DIR>` 替换为您本地存放原版 NVIDIA DLL 的目录，`<DML_DIR>` 替换为存放 `DirectML.dll` 1.15+ 与 `onnxruntime.dll` 1.20+ 的目录）：
 
 ```powershell
 # 1. 验证 VSR 1.8.3.0（5大家族 + ModelStrength 真实像素差 + 原生 10-bit PQ10 HDR10）
@@ -86,6 +92,9 @@ cmake --build build --parallel
 
 # 2. 验证 VFG Turbo（签名/SHA-256 + Medium 540/720p + High 540/480p及还原 + 混合3X + 代理DLL）
 .\build\test_vfg_turbo.exe "<RUNTIME_DIR>" ".\build\proxy\NVVideoEffects.dll"
+
+# 3. 验证 AMD / 跨显卡 VFG High DirectML 后端（RTX CUDA 真值 vs RTX DML vs AMD Radeon 硬件）
+.\build\test_vfg_amd_dml.exe "<RUNTIME_DIR>" "<DML_DIR>"
 ```
 
 ---
@@ -99,6 +108,7 @@ add_subdirectory(path/to/NV-VFG-Turbo)
 target_link_libraries(your_app PRIVATE
     nv_turbo::vfg_static   # VFG Drop-in 静态 Shim（NvVFX_*）
     nv_turbo::vfg_d3d12    # 可选：D3D12 <-> CUDA 零拷贝桥接
+    nv_turbo::vfg_amd_dml  # 可选：AMD / 跨显卡 VFG High DirectML + HLSL 后端
     nv_turbo::vsr_static   # VSR 1.8.3.0 原生 D3D12 NGX SDK
 )
 ```
@@ -178,6 +188,39 @@ NvVFX_DestroyEffect(vfg);
 
 ---
 
+## 四-B、AMD / 跨显卡 VFG High（DirectML + HLSL 后端，`nv_turbo::vfg_amd_dml`）
+
+针对无 CUDA 的 **AMD Radeon（RX 6000 / 7000 / 9000 / Radeon 核显）**、**Intel Arc** 或通用 D3D12 GPU，`VfgAmdDmlBackend` 可在不修改磁盘上原版 `nvVFXVideoFrameGeneration.dll` 的前提下，直接运行**真正的 NVIDIA VFG High（`FGXEMA32` / EMA-VFI dim=32 no-refine）算法与权重**：
+
+- **零离线依赖、零磁盘修改**：初始化时以只读内存映射读取原版 DLL `.rsrc` 中的 226 张未加密 FP16 `FGXEMA32` 权重（35.07 MiB），通过内置 C++20 Protobuf 序列化器在内存中直接构建 3 个静态形状纯 FP16 ONNX 图（`backbone`、`flow_b0`、`flow_b1`），全程不依赖 Python/PyTorch，也不落盘任何权重文件。
+- **100% 驻留 GPU 零拷贝管线**：在调用方 `ID3D12Device` / `ID3D12CommandQueue` 上串联：
+  1. `PreprocessCS`（HLSL）：支持 `RGBA8`、`BGRA8`、**10-bit HDR10 (`R10G10B10A2_UNORM`)**、`RGBA16F` 直接降采样并对称补边至 `540p/480p/384p` 平面 FP16；
+  2. `backbone`（DirectML 融合单图）：每对源帧**只跑一次**并将特征常驻 GPU，`3X/4X` 后续子帧传入 `reuseBackbone = true` 直接跳过 `Preprocess + Backbone`（像素与未缓存运行 **逐 bit 完全一致**）；
+  3. `flow_b0` → `FlowMidWarpCS`（HLSL 4 路反向 Warp + 2×2 融合降采样，彻底消除 ONNX `GridSample` 与 FP32 转换）→ `flow_b1`（全部纯 FP16 DirectML 融合单图，全厂商零报错）；
+  4. `FinalMergeCS`（HLSL）：全分辨率 4 路 Softmax 反向 Warp 融合直出 `RWTexture2D`。
+
+```cpp
+#include "nv_vfg_turbo/nv_vfg_amd_dml.h"
+
+nv_turbo::VfgAmdDmlConfig cfg{};
+cfg.width = 1920;
+cfg.height = 1080;
+cfg.format = DXGI_FORMAT_R8G8B8A8_UNORM; // 也支持 BGRA8 / R10G10B10A2_UNORM / RGBA16F
+cfg.flowResolution = 540;                // 540(默认对齐原生High) / 480 / 448 / 384
+cfg.vfgDllPath = L"D:\\runtime\\nvidia-vfg";     // 含原版 nvVFXVideoFrameGeneration.dll
+cfg.dmlRuntimeDir = L"D:\\runtime\\dml-ort";     // 含 DirectML.dll(1.15+) + onnxruntime.dll(1.20+)
+
+nv_turbo::VfgAmdDmlBackend vfgDml;
+std::string err;
+vfgDml.initialize(d3d12Device, cmdQueue, cfg, err);
+
+// 3X 补帧示例：子帧 1/3 计算 backbone，子帧 2/3 直接复用 GPU 特征缓存（快 ~89%）
+vfgDml.generateSync(cmdList, allocator, prevTex, currTex, outTex1, 1.0f / 3.0f, /*reuseBackbone=*/false, err);
+vfgDml.generateSync(cmdList, allocator, prevTex, currTex, outTex2, 2.0f / 3.0f, /*reuseBackbone=*/true,  err);
+```
+
+---
+
 ## 五、VSR 1.8.3.0 Turbo SDK 使用方式（100% 零补丁）
 
 ### 方式 1：独立零依赖 D3D12 C++20 调用（推荐，链接 `nv_turbo::vsr_static`）
@@ -243,6 +286,16 @@ vsr.evaluate(cmdList, hdrPq10In, hdrPq10Out, NV_VSR_QUALITY_HIGH_BITRATE_MEDIUM,
   - High 可逆光流缩放：`540p` 默认（零写入）**15.148 ms** → `480p` **12.186 ms（-19.6%）** → 销毁后 `540p` 干净还原 **15.084 ms**；
   - Mixed-Quality 3X 混合路由：侧子帧 `sub=1/3`（Medium）**2.783 ms**，中子帧 `sub=2/3`（High@480p）**12.189 ms**；
   - 代理 `NVVideoEffects.dll` + 重命名 `NVVideoEffects_nv.dll` 免配置直插透明转发通过。
+- **`test_vfg_amd_dml.exe`**（0 失败，1920×1080 纹理运动场景，与本机 RTX 5070 原生 CUDA VFG High 逐像素对比）：
+  - **NVIDIA RTX 5070 DirectML（`0x10DE`）**：
+    - `540p`：`t=0.5` 全链路 **25.60 ms**（`pre=0.01 / bb=22.91 / flow=2.58 / merge=0.09`），**PSNR = 70.29 dB**（`MAE = 0.006/255`）；对比同机原生 CUDA SASS `14.63 ms`；
+    - `3X` 复用 backbone 缓存：`t=1/3` **PSNR = 71.34 dB**，`t=2/3` 缓存子帧仅 **2.82 ms**（**PSNR = 71.32 dB**，与非缓存逐 bit 一致），`3X` 均摊每生成帧 **14.21 ms（提速 44.5%）**；
+    - 光流降采样扩展：`480p` 全量 **19.11 ms** / 缓存 **2.11 ms**（对比原生 CUDA 480p **PSNR = 69.12 dB**）；`384p` 全量 **12.23 ms** / 缓存 **1.38 ms**；
+    - 10-bit HDR10（`R10G10B10A2_UNORM`）：对比原生 CUDA 10-bit **PSNR = 73.88 dB**（`MAE = 0.008/255`）。
+  - **真实 AMD Radeon 硬件（`AMD Radeon(TM) Graphics`，`0x1002`，Ryzen 7000 2-CU RDNA2 核显）**：
+    - 内存建图 + 3 个 DirectML 融合会话初始化 **1.39 s**，全程 0 报错、0 CPU 回退；
+    - `540p` 对比 RTX 5070 原生 NVIDIA CUDA VFG High：`t=0.5` **PSNR = 69.92 dB**、`t=1/3` **PSNR = 70.91 dB**、`t=2/3`（缓存）**PSNR = 70.61 dB**（与非缓存逐 bit 一致）；10-bit HDR10 **PSNR = 72.36 dB**；
+    - 缓存子帧由 `2333.5 ms` 降至 `100.7 ms`（`3X` 均摊提速 **47.8%**；注：该 2-CU 核显仅用于验证真实 AMD DirectML 硬件执行与像素一致性，不能代表 RX 7000 / 9000 独显的实际帧耗时）。
 
 ---
 

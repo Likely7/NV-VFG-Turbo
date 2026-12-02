@@ -80,6 +80,24 @@ target_link_libraries(nv_vfg_d3d12_bridge PUBLIC nv_vfg_turbo_static d3d12 dxgi 
 add_library(nv_turbo::vfg_d3d12 ALIAS nv_vfg_d3d12_bridge)
 
 # ============================================================================
+# 3b. VFG AMD / Cross-GPU DirectML + HLSL Backend (runs untouched FGXEMA32 on AMD/Intel/NV)
+# ============================================================================
+add_library(nv_vfg_amd_dml STATIC
+    src/vfg/vfg_ema32_onnx_builder.cpp
+    src/vfg/vfg_amd_dml.cpp
+)
+target_include_directories(nv_vfg_amd_dml
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ort_dml_headers
+)
+target_compile_definitions(nv_vfg_amd_dml PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(nv_vfg_amd_dml PUBLIC d3d12 dxgi PRIVATE d3dcompiler)
+add_library(nv_turbo::vfg_amd_dml ALIAS nv_vfg_amd_dml)
+
+# ============================================================================
 # 4. VSR 1.8.3.0 Turbo SDK — Static & Shared (100% zero binary patches)
 # ============================================================================
 add_library(nv_vsr_turbo_static STATIC
@@ -123,4 +141,7 @@ if(NV_TURBO_BUILD_TESTS)
 
     add_executable(test_vfg_turbo tests/test_vfg_turbo.cpp)
     target_link_libraries(test_vfg_turbo PRIVATE nv_turbo::vfg_d3d12)
+
+    add_executable(test_vfg_amd_dml tests/test_vfg_amd_dml.cpp)
+    target_link_libraries(test_vfg_amd_dml PRIVATE nv_turbo::vfg_amd_dml nv_turbo::vfg_d3d12)
 endif()
