@@ -190,6 +190,8 @@ NvVFX_DestroyEffect(vfg);
 
 ## 四-B、AMD / 跨显卡 VFG High（DirectML + HLSL 后端，`nv_turbo::vfg_amd_dml`）
 
+> **⚠️ 严格后端边界（不要混用）**：本 DirectML + HLSL 后端（`VfgAmdDmlBackend`）**专为 AMD Radeon（RX 6000 / 7000 / 9000 / Radeon 核显）等无 CUDA 显卡设计**。**NVIDIA 显卡请始终维持原生 CUDA VFG 管线（`nv_turbo::vfg_static` / `nv_turbo::vfg_d3d12`）**——原生路径支持完整 Low/Medium/High 档位、更低显存与初始化开销，两者严禁混用（本仓库 `test_vfg_amd_dml.exe` 在 RTX 5070 上跑 DirectML 仅用于与同卡原生 CUDA 做画质 PSNR 与性能基准对照）。
+
 针对无 CUDA 的 **AMD Radeon（RX 6000 / 7000 / 9000 / Radeon 核显）**、**Intel Arc** 或通用 D3D12 GPU，`VfgAmdDmlBackend` 可在不修改磁盘上原版 `nvVFXVideoFrameGeneration.dll` 的前提下，直接运行**真正的 NVIDIA VFG High（`FGXEMA32` / EMA-VFI dim=32 no-refine）算法与权重**：
 
 - **零离线依赖、零磁盘修改**：初始化时以只读内存映射读取原版 DLL `.rsrc` 中的 226 张未加密 FP16 `FGXEMA32` 权重（35.07 MiB），通过内置 C++20 Protobuf 序列化器在内存中直接构建纯 FP16 静态形状 ONNX 图（`bb_s0..s8` + `flow_b0` + `flow_b1`），全程不依赖 Python/PyTorch，也不落盘任何权重文件。
